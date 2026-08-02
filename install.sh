@@ -1328,6 +1328,10 @@ import time
 import requests
 import urllib3
 import json
+import socket
+import subprocess
+import urllib.parse
+from urllib.parse import urlparse, parse_qs
 
 urllib3.disable_warnings()
 
@@ -1357,6 +1361,82 @@ def get_db():
     conn = sqlite3.connect(DB_PATH, timeout=20)
     conn.row_factory = sqlite3.Row
     return conn
+
+# ----- XRAY TUNNEL LOGIC FOR API (FASTAPI) DELETION -----
+def get_free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(('', 0))
+        return s.getsockname()[1]
+
+def build_xray_outbound(vless_link):
+    vless_link = vless_link.strip()
+    if not vless_link.lower().startswith("vless://"): return None
+    vless_link = "vless://" + vless_link[8:]
+    parsed = urllib.parse.urlparse(vless_link)
+    uuid_val = parsed.username
+    address = parsed.hostname
+    port = parsed.port
+    if not uuid_val or not address or not port: return None
+    qs = parse_qs(parsed.query, keep_blank_values=True)
+    def get_qs(key, default=""): 
+        val = qs.get(key, [""])[0]
+        return val if val != "" else default
+    
+    network = get_qs("type", "tcp")
+    security = get_qs("security", "none")
+    sni = get_qs("sni", "")
+    fp = get_qs("fp", "")
+    pbk = get_qs("pbk", "")
+    sid = get_qs("sid", "")
+    path = get_qs("path", "")
+    host = get_qs("host", "")
+    
+    outbound = {
+        "protocol": "vless",
+        "settings": {"vnext": [{"address": address, "port": int(port), "users": [{"id": uuid_val, "encryption": "none"}]}]},
+        "streamSettings": {"network": network, "security": security}
+    }
+    if security == "tls":
+        outbound["streamSettings"]["tlsSettings"] = {"serverName": sni or host or address, "fingerprint": fp}
+    elif security == "reality":
+        outbound["streamSettings"]["realitySettings"] = {"serverName": sni or host or address, "fingerprint": fp, "publicKey": pbk, "shortId": sid, "spiderX": get_qs("spx", "/")}
+    if network == "ws":
+        outbound["streamSettings"]["wsSettings"] = {"path": path, "headers": {"Host": host} if host else {}}
+    return outbound
+
+class XrayTunnelContext:
+    def __init__(self, vless_link):
+        self.vless_link = vless_link
+        self.process = None
+        self.local_port = None
+
+    def __enter__(self):
+        if not self.vless_link or not self.vless_link.strip().lower().startswith("vless://"):
+            return None
+        outbound = build_xray_outbound(self.vless_link)
+        if not outbound: return None
+        
+        self.local_port = get_free_port()
+        config = {
+            "log": {"loglevel": "warning"},
+            "inbounds": [{"port": self.local_port, "listen": "127.0.0.1", "protocol": "socks", "settings": {"udp": True}}],
+            "outbounds": [outbound]
+        }
+        config_path = f'/tmp/xray_config_main_{self.local_port}.json'
+        with open(config_path, 'w') as f: json.dump(config, f)
+        
+        self.process = subprocess.Popen(['/usr/local/bin/xray', 'run', '-c', config_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(2)
+        if self.process.poll() is not None: return None
+        return f"socks5://127.0.0.1:{self.local_port}"
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self.process:
+            try: 
+                self.process.terminate()
+                self.process.wait()
+            except: pass
+# --------------------------------------------------------
 
 class ServerModel(BaseModel): name: str; host: str; user: str; password: str; xray_config: Optional[str] = ""
 class BroadcastModel(BaseModel): message: str; target_server: str
@@ -1434,7 +1514,8 @@ def delete_expired_48h():
         servers_to_clean[sh].append(client)
 
     c.execute("SELECT * FROM servers")
-    servers = {s['name']: dict(s) for s in c.fetchall()}
+    # مشکل اصلی حذف نکردن برطرف شد (دسترسی دقیق با host)
+    servers = {s['host']: dict(s) for s in c.fetchall()}
 
     deleted_count = 0
 
@@ -1445,33 +1526,37 @@ def delete_expired_48h():
         url = srv['host'].rstrip('/')
         if not url.startswith("http"): url = "https://" + url
 
-        session = requests.Session()
-        session.verify = False
-        try:
-            login_res = session.post(f"{url}/login", data={"username": srv['user'], "password": srv['password']}, timeout=10)
-            if not login_res.json().get("success"): continue
+        # اجرای تونل Xray به صورت لوکال در زمان حذف، برای دسترسی به سرورهای فیلترشده
+        with XrayTunnelContext(srv['xray_config']) as proxy_url:
+            proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+            
+            session = requests.Session()
+            session.verify = False
+            try:
+                login_res = session.post(f"{url}/login", data={"username": srv['user'], "password": srv['password']}, proxies=proxies, timeout=15)
+                if not login_res.json().get("success"): continue
 
-            inb_res = session.get(f"{url}/panel/api/inbounds/list", timeout=10)
-            inbounds = inb_res.json().get("obj", [])
+                inb_res = session.get(f"{url}/panel/api/inbounds/list", proxies=proxies, timeout=15)
+                inbounds = inb_res.json().get("obj", [])
 
-            uuid_to_inbound = {}
-            for ib in inbounds:
-                try:
-                    settings = json.loads(ib.get('settings', '{}'))
-                    for cl in settings.get('clients', []):
-                        uuid_to_inbound[cl['id']] = ib['id']
-                except: pass
+                uuid_to_inbound = {}
+                for ib in inbounds:
+                    try:
+                        settings = json.loads(ib.get('settings', '{}'))
+                        for cl in settings.get('clients', []):
+                            uuid_to_inbound[cl['id']] = ib['id']
+                    except: pass
 
-            for cl in clients:
-                uid = cl['uuid']
-                inb_id = uuid_to_inbound.get(uid)
-                if inb_id is not None:
-                    del_res = session.post(f"{url}/panel/api/inbounds/{inb_id}/delClient/{uid}", timeout=10)
-                    if del_res.json().get("success"):
-                        c.execute("DELETE FROM client_live_stats WHERE uuid=?", (uid,))
-                        c.execute("DELETE FROM uuid_user_map WHERE uuid=?", (uid,))
-                        deleted_count += 1
-        except: pass
+                for cl in clients:
+                    uid = cl['uuid']
+                    inb_id = uuid_to_inbound.get(uid)
+                    if inb_id is not None:
+                        del_res = session.post(f"{url}/panel/api/inbounds/{inb_id}/delClient/{uid}", proxies=proxies, timeout=15)
+                        if del_res.json().get("success"):
+                            c.execute("DELETE FROM client_live_stats WHERE uuid=?", (uid,))
+                            c.execute("DELETE FROM uuid_user_map WHERE uuid=?", (uid,))
+                            deleted_count += 1
+            except: pass
 
     conn.commit()
     conn.close()
@@ -1503,6 +1588,15 @@ def update_server(server_id: int, server: ServerModel):
 @app.delete("/api/servers/{server_id}")
 def delete_server(server_id: int):
     conn = get_db(); c = conn.cursor()
+    
+    # حذف اطلاعات فانتوم کاربرانی که در داشبورد گیر می‌کردند
+    c.execute("SELECT host FROM servers WHERE id=?", (server_id,))
+    row = c.fetchone()
+    if row:
+        shost = row['host']
+        c.execute("DELETE FROM client_live_stats WHERE server_host=?", (shost,))
+        c.execute("DELETE FROM uuid_user_map WHERE server_host=?", (shost,))
+        
     c.execute("DELETE FROM servers WHERE id=?", (server_id,))
     conn.commit(); conn.close()
     return {"status": "success"}
