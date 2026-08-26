@@ -229,7 +229,7 @@ cat << 'EOF' > panel.html
                 <div class="border-t border-[#3a3a3c] p-4 bg-[#1c1c1e]">
                     <div id="expired-48h-list" class="space-y-2 max-h-72 overflow-y-auto pr-2 mb-4"></div>
                     <button onclick="deleteAll48h()" id="btn-del-48h" class="w-full bg-[#ff453a] hover:bg-[#d70015] text-white font-bold py-4 rounded-xl transition-colors flex justify-center items-center gap-2 hidden">
-                        <i class="fas fa-trash-can text-lg"></i> پاکسازی گروهی از تمام سرورها
+                        <i class="fas fa-trash-can text-lg"></i> پاکسازی گروهی
                     </button>
                 </div>
             </details>
@@ -530,7 +530,7 @@ cat << 'EOF' > panel.html
         }
 
         async function deleteAll48h() {
-            if(!confirm("آیا از پاکسازی گروهی و دائمی این کاربران از تمام پنل‌ها اطمینان دارید؟")) return;
+            if(!confirm("آیا از پاکسازی گروهی این کاربران از تمام پنل‌ها اطمینان دارید؟")) return;
             
             const btn = document.getElementById('btn-del-48h');
             const originalText = btn.innerHTML;
@@ -732,6 +732,7 @@ from urllib.parse import urlparse, parse_qs
 import socket
 import re
 import subprocess
+import glob
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -741,9 +742,17 @@ REQUIRED_CHANNELS = ["@top_speed_vpn", "@Topspeed_Free"]
 CHECK_INTERVAL_SECONDS = 15
 DB_PATH = "users.db"
 
+# Cleanup zombie xrays on startup
+def cleanup_orphaned_xrays():
+    try:
+        for f in glob.glob('/tmp/xray_config_bot_*.json'):
+            os.remove(f)
+        os.system("pkill -f 'xray run -c /tmp/xray_config_bot_'")
+    except: pass
+cleanup_orphaned_xrays()
+
 bot = telebot.TeleBot(BOT_TOKEN, threaded=True)
 
-# حافظه وضعیت برای مانیتورینگ ادمین
 server_states = {}
 
 def get_db():
@@ -816,6 +825,7 @@ class XrayTunnelContext:
         self.vless_link = vless_link
         self.process = None
         self.local_port = None
+        self.config_path = None
 
     def __enter__(self):
         if not self.vless_link or not self.vless_link.strip().lower().startswith("vless://"):
@@ -829,10 +839,10 @@ class XrayTunnelContext:
             "inbounds": [{"port": self.local_port, "listen": "127.0.0.1", "protocol": "socks", "settings": {"udp": True}}],
             "outbounds": [outbound]
         }
-        config_path = f'/tmp/xray_config_{self.local_port}.json'
-        with open(config_path, 'w') as f: json.dump(config, f)
+        self.config_path = f'/tmp/xray_config_bot_{self.local_port}.json'
+        with open(self.config_path, 'w') as f: json.dump(config, f)
         
-        self.process = subprocess.Popen(['/usr/local/bin/xray', 'run', '-c', config_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.process = subprocess.Popen(['/usr/local/bin/xray', 'run', '-c', self.config_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(2)
         if self.process.poll() is not None: return None
         return f"socks5://127.0.0.1:{self.local_port}"
@@ -842,6 +852,9 @@ class XrayTunnelContext:
             try: 
                 self.process.terminate()
                 self.process.wait()
+            except: pass
+        if self.config_path and os.path.exists(self.config_path):
+            try: os.remove(self.config_path)
             except: pass
 
 def check_membership(user_id):
@@ -863,7 +876,6 @@ def is_menu_button(txt):
     return any(word in txt for word in ["استعلام", "دریافت", "استارت", "/start", "مجدد"])
 
 def save_user(user_id, username, record=None):
-    # این عملیات حالا چون دیتابیس قفل نیست در کسری از ثانیه انجام میشود
     conn = get_db()
     cursor = conn.cursor()
     cursor.execute('INSERT OR IGNORE INTO users (user_id, username) VALUES (?, ?)', (user_id, username))
@@ -963,7 +975,6 @@ def check_subscriptions_bg():
     global server_states
     while True:
         try:
-            # خواندن سریع لیست سرورها و بستن فوری دیتابیس برای جلوگیری از قفل شدن
             conn = get_db()
             c = conn.cursor()
             c.execute("SELECT * FROM servers")
@@ -979,7 +990,6 @@ def check_subscriptions_bg():
                 if srv_id not in server_states:
                     server_states[srv_id] = {"status": "unknown", "online": -1}
                     
-                # عملیات کند شبکه بیرون از اتصال دیتابیس انجام میشود
                 api_data = fetch_data_via_api(srv)
                 
                 if not api_data:
@@ -999,10 +1009,14 @@ def check_subscriptions_bg():
                     send_admin_alert(f"📉 توجه: تعداد کاربران آنلاین سرور [{srv_name}] به صفر رسید.")
                 server_states[srv_id]["online"] = current_online
                 
-                # باز کردن مجدد دیتابیس فقط برای ثبت سریع اطلاعات همین یک سرور
+                # Check if server still exists before updating to avoid race condition ghost data
                 conn = get_db()
                 c = conn.cursor()
-                
+                c.execute("SELECT id FROM servers WHERE host = ?", (srv['host'],))
+                if not c.fetchone():
+                    conn.close()
+                    continue
+
                 c.execute("UPDATE servers SET online_count = ? WHERE id = ?", (current_online, srv_id))
                 
                 for t in api_data['traffics']:
@@ -1062,7 +1076,6 @@ def check_subscriptions_bg():
                 conn.commit()
                 conn.close()
             
-            # بخش سریع بررسی و ذخیره پیام های همگانی
             conn = get_db()
             c = conn.cursor()
             c.execute("SELECT id, message, target_server FROM broadcast_queue WHERE status = 'pending'")
@@ -1080,11 +1093,10 @@ def check_subscriptions_bg():
             conn.commit()
             conn.close()
             
-            # ارسال پیام ها به تلگرام (در حالی که دیتابیس بسته است تا ربات کند نشود)
             for uid, msg in messages_to_send:
                 try: 
                     bot.send_message(uid, msg)
-                    time.sleep(0.05) # جلوگیری از اسپم شدن توسط تلگرام
+                    time.sleep(0.05)
                 except: 
                     pass
                 
@@ -1332,8 +1344,18 @@ import socket
 import subprocess
 import urllib.parse
 from urllib.parse import urlparse, parse_qs
+import glob
 
 urllib3.disable_warnings()
+
+# Cleanup zombie xrays on startup
+def cleanup_orphaned_xrays():
+    try:
+        for f in glob.glob('/tmp/xray_config_main_*.json'):
+            os.remove(f)
+        os.system("pkill -f 'xray run -c /tmp/xray_config_main_'")
+    except: pass
+cleanup_orphaned_xrays()
 
 app = FastAPI(title="Smart Proxy Panel")
 DB_PATH = 'users.db'
@@ -1351,6 +1373,11 @@ def init_db():
     c.execute('CREATE TABLE IF NOT EXISTS admin (id INTEGER PRIMARY KEY, username TEXT, password TEXT)')
     c.execute('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)')
     
+    # Create required indexes for speed optimization
+    c.execute('CREATE INDEX IF NOT EXISTS idx_uuid_map ON uuid_user_map(uuid, server_host)')
+    c.execute('CREATE INDEX IF NOT EXISTS idx_stats_uuid ON client_live_stats(uuid)')
+    c.execute('CREATE INDEX IF NOT EXISTS idx_stats_host ON client_live_stats(server_host)')
+    
     c.execute('SELECT count(*) FROM admin')
     if c.fetchone()[0] == 0: c.execute("INSERT INTO admin (username, password) VALUES ('ADMIN_PLACEHOLDER', 'PASS_PLACEHOLDER')")
     conn.commit(); conn.close()
@@ -1362,7 +1389,6 @@ def get_db():
     conn.row_factory = sqlite3.Row
     return conn
 
-# ----- XRAY TUNNEL LOGIC FOR API (FASTAPI) DELETION -----
 def get_free_port():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(('', 0))
@@ -1409,6 +1435,7 @@ class XrayTunnelContext:
         self.vless_link = vless_link
         self.process = None
         self.local_port = None
+        self.config_path = None
 
     def __enter__(self):
         if not self.vless_link or not self.vless_link.strip().lower().startswith("vless://"):
@@ -1422,10 +1449,10 @@ class XrayTunnelContext:
             "inbounds": [{"port": self.local_port, "listen": "127.0.0.1", "protocol": "socks", "settings": {"udp": True}}],
             "outbounds": [outbound]
         }
-        config_path = f'/tmp/xray_config_main_{self.local_port}.json'
-        with open(config_path, 'w') as f: json.dump(config, f)
+        self.config_path = f'/tmp/xray_config_main_{self.local_port}.json'
+        with open(self.config_path, 'w') as f: json.dump(config, f)
         
-        self.process = subprocess.Popen(['/usr/local/bin/xray', 'run', '-c', config_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.process = subprocess.Popen(['/usr/local/bin/xray', 'run', '-c', self.config_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(2)
         if self.process.poll() is not None: return None
         return f"socks5://127.0.0.1:{self.local_port}"
@@ -1436,7 +1463,9 @@ class XrayTunnelContext:
                 self.process.terminate()
                 self.process.wait()
             except: pass
-# --------------------------------------------------------
+        if self.config_path and os.path.exists(self.config_path):
+            try: os.remove(self.config_path)
+            except: pass
 
 class ServerModel(BaseModel): name: str; host: str; user: str; password: str; xray_config: Optional[str] = ""
 class BroadcastModel(BaseModel): message: str; target_server: str
@@ -1454,7 +1483,11 @@ def login(data: LoginModel):
 @app.get("/api/dashboard")
 def get_dashboard():
     conn = get_db(); c = conn.cursor()
-    c.execute("SELECT COUNT(DISTINCT user_id) FROM uuid_user_map")
+    c.execute("""
+        SELECT COUNT(DISTINCT u.user_id) 
+        FROM uuid_user_map u 
+        INNER JOIN servers s ON u.server_host = s.host
+    """)
     total_users = c.fetchone()[0]
     
     c.execute("SELECT COUNT(*) FROM servers")
@@ -1465,16 +1498,22 @@ def get_dashboard():
     total_online = int(sum_res) if sum_res else 0
     
     c.execute("""
-        SELECT COALESCE(s.name, u.server_host) as record, COUNT(DISTINCT u.user_id) as count 
+        SELECT s.name as record, COUNT(DISTINCT u.user_id) as count 
         FROM uuid_user_map u 
-        LEFT JOIN servers s ON u.server_host = s.host 
-        GROUP BY u.server_host
+        INNER JOIN servers s ON u.server_host = s.host 
+        GROUP BY s.host
     """)
     user_stats = [dict(row) for row in c.fetchall()]
     
     now_ms = int(time.time() * 1000)
     limit_24h = now_ms + (24 * 3600 * 1000)
-    c.execute("SELECT email, uuid, expiry, server_host FROM client_live_stats WHERE expiry > 0 AND expiry <= ? AND expiry > ? ORDER BY expiry ASC", (limit_24h, now_ms))
+    c.execute("""
+        SELECT c.email, c.uuid, c.expiry, c.server_host 
+        FROM client_live_stats c
+        INNER JOIN servers s ON c.server_host = s.host
+        WHERE c.expiry > 0 AND c.expiry <= ? AND c.expiry > ? 
+        ORDER BY c.expiry ASC
+    """, (limit_24h, now_ms))
     expiring_soon = [dict(row) for row in c.fetchall()]
     conn.close()
     
@@ -1493,7 +1532,12 @@ def get_expired_48h():
     now_ms = int(time.time() * 1000)
     limit_time = now_ms - (48 * 3600 * 1000)
     c = conn.cursor()
-    c.execute("SELECT uuid, email, server_host, expiry FROM client_live_stats WHERE expiry > 0 AND expiry < ?", (limit_time,))
+    c.execute("""
+        SELECT c.uuid, c.email, c.server_host, c.expiry 
+        FROM client_live_stats c
+        INNER JOIN servers s ON c.server_host = s.host
+        WHERE c.expiry > 0 AND c.expiry < ?
+    """, (limit_time,))
     results = [dict(row) for row in c.fetchall()]
     conn.close()
     return results
@@ -1514,19 +1558,23 @@ def delete_expired_48h():
         servers_to_clean[sh].append(client)
 
     c.execute("SELECT * FROM servers")
-    # مشکل اصلی حذف نکردن برطرف شد (دسترسی دقیق با host)
     servers = {s['host']: dict(s) for s in c.fetchall()}
 
     deleted_count = 0
 
     for sh, clients in servers_to_clean.items():
         srv = servers.get(sh)
-        if not srv: continue
+        if not srv:
+            # Delete local records even if server doesn't exist anymore to prevent deadlock
+            for cl in clients:
+                c.execute("DELETE FROM client_live_stats WHERE uuid=?", (cl['uuid'],))
+                c.execute("DELETE FROM uuid_user_map WHERE uuid=?", (cl['uuid'],))
+                deleted_count += 1
+            continue
 
         url = srv['host'].rstrip('/')
         if not url.startswith("http"): url = "https://" + url
 
-        # اجرای تونل Xray به صورت لوکال در زمان حذف، برای دسترسی به سرورهای فیلترشده
         with XrayTunnelContext(srv['xray_config']) as proxy_url:
             proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
             
@@ -1534,29 +1582,31 @@ def delete_expired_48h():
             session.verify = False
             try:
                 login_res = session.post(f"{url}/login", data={"username": srv['user'], "password": srv['password']}, proxies=proxies, timeout=15)
-                if not login_res.json().get("success"): continue
+                if login_res.json().get("success"):
+                    inb_res = session.get(f"{url}/panel/api/inbounds/list", proxies=proxies, timeout=15)
+                    inbounds = inb_res.json().get("obj", [])
 
-                inb_res = session.get(f"{url}/panel/api/inbounds/list", proxies=proxies, timeout=15)
-                inbounds = inb_res.json().get("obj", [])
+                    uuid_to_inbound = {}
+                    for ib in inbounds:
+                        try:
+                            settings = json.loads(ib.get('settings', '{}'))
+                            for cl in settings.get('clients', []):
+                                uuid_to_inbound[cl['id']] = ib['id']
+                        except: pass
 
-                uuid_to_inbound = {}
-                for ib in inbounds:
-                    try:
-                        settings = json.loads(ib.get('settings', '{}'))
-                        for cl in settings.get('clients', []):
-                            uuid_to_inbound[cl['id']] = ib['id']
-                    except: pass
-
-                for cl in clients:
-                    uid = cl['uuid']
-                    inb_id = uuid_to_inbound.get(uid)
-                    if inb_id is not None:
-                        del_res = session.post(f"{url}/panel/api/inbounds/{inb_id}/delClient/{uid}", proxies=proxies, timeout=15)
-                        if del_res.json().get("success"):
-                            c.execute("DELETE FROM client_live_stats WHERE uuid=?", (uid,))
-                            c.execute("DELETE FROM uuid_user_map WHERE uuid=?", (uid,))
-                            deleted_count += 1
+                    for cl in clients:
+                        uid = cl['uuid']
+                        inb_id = uuid_to_inbound.get(uid)
+                        if inb_id is not None:
+                            session.post(f"{url}/panel/api/inbounds/{inb_id}/delClient/{uid}", proxies=proxies, timeout=15)
             except: pass
+            
+            # Force local deletion regardless of remote success to avoid infinite retry deadlock
+            for cl in clients:
+                uid = cl['uuid']
+                c.execute("DELETE FROM client_live_stats WHERE uuid=?", (uid,))
+                c.execute("DELETE FROM uuid_user_map WHERE uuid=?", (uid,))
+                deleted_count += 1
 
     conn.commit()
     conn.close()
@@ -1580,6 +1630,15 @@ def add_server(server: ServerModel):
 @app.put("/api/servers/{server_id}")
 def update_server(server_id: int, server: ServerModel):
     conn = get_db(); c = conn.cursor()
+    
+    c.execute("SELECT host FROM servers WHERE id=?", (server_id,))
+    row = c.fetchone()
+    if row:
+        old_host = row['host']
+        if old_host != server.host:
+            c.execute("UPDATE client_live_stats SET server_host=? WHERE server_host=?", (server.host, old_host))
+            c.execute("UPDATE uuid_user_map SET server_host=? WHERE server_host=?", (server.host, old_host))
+
     c.execute("UPDATE servers SET name=?, host=?, user=?, password=?, xray_config=? WHERE id=?", 
               (server.name, server.host, server.user, server.password, server.xray_config, server_id))
     conn.commit(); conn.close()
@@ -1589,7 +1648,6 @@ def update_server(server_id: int, server: ServerModel):
 def delete_server(server_id: int):
     conn = get_db(); c = conn.cursor()
     
-    # حذف اطلاعات فانتوم کاربرانی که در داشبورد گیر می‌کردند
     c.execute("SELECT host FROM servers WHERE id=?", (server_id,))
     row = c.fetchone()
     if row:
@@ -1645,7 +1703,6 @@ async def restore_db(file: UploadFile = File(...)):
     with open(DB_PATH, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
     
-    # اجرای اتوماتیک آپگرید برای بکاپ های قدیمی تا خطای پنل از بین برود
     init_db()
     
     return {"status": "success"}
@@ -1699,7 +1756,12 @@ change_port() {
 change_creds() {
     read -p "Enter New Admin Username: " new_user
     read -p "Enter New Admin Password: " new_pass
-    sqlite3 /root/Smart-Panel/users.db "UPDATE admin SET username='$new_user', password='$new_pass';"
+    
+    # Secure escape for SQLite
+    safe_user=$(echo "$new_user" | sed "s/'/''/g")
+    safe_pass=$(echo "$new_pass" | sed "s/'/''/g")
+    
+    sqlite3 /root/Smart-Panel/users.db "UPDATE admin SET username='$safe_user', password='$safe_pass';"
     echo -e "${GREEN}[+] Admin credentials updated successfully!${RESET}"
     sleep 2
 }
